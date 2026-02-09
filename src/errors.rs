@@ -4,6 +4,15 @@ use std::sync::{Mutex, OnceLock};
 use std::{fs::OpenOptions, panic};
 use thiserror::Error;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanErrorKind {
+    InvalidInput,
+    PermissionDenied,
+    Io,
+    Cancelled,
+    Panic,
+}
+
 #[derive(Debug, Error)]
 pub enum ScanError {
     #[error("invalid scan input: {0}")]
@@ -30,11 +39,30 @@ impl ScanError {
         }
     }
 
-    pub fn is_permission_denied(&self) -> bool {
+    pub fn kind(&self) -> ScanErrorKind {
         match self {
-            ScanError::Io { source, .. } => source.kind() == io::ErrorKind::PermissionDenied,
-            _ => false,
+            ScanError::InvalidInput(_) => ScanErrorKind::InvalidInput,
+            ScanError::ThreadSpawn(source) => {
+                if source.kind() == io::ErrorKind::PermissionDenied {
+                    ScanErrorKind::PermissionDenied
+                } else {
+                    ScanErrorKind::Io
+                }
+            }
+            ScanError::Io { source, .. } => {
+                if source.kind() == io::ErrorKind::PermissionDenied {
+                    ScanErrorKind::PermissionDenied
+                } else {
+                    ScanErrorKind::Io
+                }
+            }
+            ScanError::Cancelled => ScanErrorKind::Cancelled,
+            ScanError::Panic(_) => ScanErrorKind::Panic,
         }
+    }
+
+    pub fn is_permission_denied(&self) -> bool {
+        self.kind() == ScanErrorKind::PermissionDenied
     }
 }
 
@@ -89,7 +117,7 @@ pub fn install_panic_log_hook(path: impl AsRef<Path>) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::ScanError;
+    use super::{ScanError, ScanErrorKind};
     use std::path::PathBuf;
 
     #[test]
@@ -99,6 +127,7 @@ mod tests {
             source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
         };
         assert!(err.is_permission_denied());
+        assert_eq!(err.kind(), ScanErrorKind::PermissionDenied);
         assert!(err.path().is_some());
     }
 }

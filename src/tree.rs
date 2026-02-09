@@ -35,6 +35,13 @@ pub struct NodeInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct RemovedSubtree {
+    pub removed_node_ids: Vec<NodeId>,
+    pub removed_size: u128,
+    pub parent: Option<NodeId>,
+}
+
+#[derive(Debug, Clone)]
 pub struct FileTree {
     nodes: SlotMap<NodeId, FileNode>,
     root: NodeId,
@@ -99,8 +106,23 @@ impl FileTree {
         }
     }
 
+    pub fn subtract_size_from_ancestors(&mut self, mut node: Option<NodeId>, delta: u128) {
+        while let Some(id) = node {
+            if let Some(current) = self.nodes.get_mut(id) {
+                current.size = current.size.saturating_sub(delta);
+                node = current.parent;
+            } else {
+                break;
+            }
+        }
+    }
+
     pub fn node(&self, id: NodeId) -> Option<&FileNode> {
         self.nodes.get(id)
+    }
+
+    pub fn children_of(&self, id: NodeId) -> Option<&[NodeId]> {
+        self.nodes.get(id).map(|n| n.children.as_slice())
     }
 
     pub fn iter(&self) -> impl Iterator<Item = NodeInfo> + '_ {
@@ -112,6 +134,10 @@ impl FileTree {
             parent: node.parent,
             is_hard_link: node.is_hard_link,
         })
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
     }
 
     pub fn find_by_name(&self, name: &str) -> Option<NodeInfo> {
@@ -136,6 +162,42 @@ impl FileTree {
             out.push(segment);
         }
         Some(out)
+    }
+
+    pub fn remove_subtree(&mut self, node: NodeId) -> Option<RemovedSubtree> {
+        if node == self.root {
+            return None;
+        }
+
+        let parent = self.nodes.get(node)?.parent;
+        let removed_size = self.nodes.get(node)?.size;
+
+        if let Some(parent_id) = parent {
+            if let Some(parent_node) = self.nodes.get_mut(parent_id) {
+                parent_node.children.retain(|child| *child != node);
+            }
+        }
+
+        let mut removed = Vec::new();
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            if let Some(current_node) = self.nodes.get(current) {
+                stack.extend(current_node.children.iter().copied());
+                removed.push(current);
+            }
+        }
+
+        for id in &removed {
+            let _ = self.nodes.remove(*id);
+        }
+
+        self.subtract_size_from_ancestors(parent, removed_size);
+
+        Some(RemovedSubtree {
+            removed_node_ids: removed,
+            removed_size,
+            parent,
+        })
     }
 
     pub fn total_size(&self) -> u128 {
@@ -178,5 +240,23 @@ mod tests {
 
         let resolved = tree.resolve_path(child).expect("path should resolve");
         assert!(resolved.ends_with("/tmp/demo/a.txt") || resolved.ends_with("\\tmp\\demo\\a.txt"));
+    }
+
+    #[test]
+    fn remove_subtree_updates_parent_sizes() {
+        let mut tree = FileTree::new();
+        let root = tree.insert_node(
+            tree.root_id(),
+            OsString::from("/root"),
+            EntryType::Directory,
+            10,
+            false,
+        );
+        let child = tree.insert_node(root, OsString::from("a.txt"), EntryType::File, 15, false);
+
+        let removed = tree.remove_subtree(child).expect("remove child");
+        assert_eq!(removed.removed_size, 15);
+        assert_eq!(tree.node(root).expect("root node").size, 10);
+        assert_eq!(tree.total_size(), 10);
     }
 }
